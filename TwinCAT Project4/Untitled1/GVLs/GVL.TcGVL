@@ -1,0 +1,1837 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4024.16">
+  <GVL Name="GVL" Id="{a2543102-6d96-4a38-be4d-894c021b430b}">
+    <Declaration><![CDATA[
+
+
+
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  GVL  —  Global Variable List
+//  Project  : Lumina Building Automation System
+//  PLC      : Beckhoff CX (TwinCAT 3)
+//  Author   : Lumina
+//  Version  : 2.0.0  (Production — Full Build)
+//
+//  SECTIONS
+//  ────────────────────────────────────────────────────────────────────────────
+//   1.  SYSTEM / RUNTIME
+//   2.  DALI LIGHTING        —  Single-channel primary
+//   3.  DALI GROUPS          —  16 groups (0-15)
+//   4.  DALI SCENES          —  16 scenes
+//   5.  DALI BALLASTS        —  Individual ballast addressing (up to 64)
+//   6.  CURTAINS / BLINDS    —  8 channels + global
+//   7.  FANS / VENTILATION   —  4 channels + global
+//   8.  HVAC / VALVES        —  8 zones + global
+//   9.  FLOOR HEATING        —  4 zones
+//  10.  ANALOG INPUTS        —  AI1-AI16 raw + scaled
+//  11.  ANALOG OUTPUTS       —  AO1-AO16 raw + scaled
+//  12.  SENSORS — Occupancy / PIR
+//  13.  SENSORS — Lux / Daylight
+//  14.  SENSORS — Door contacts
+//  15.  SENSORS — Window contacts
+//  16.  TEMPERATURE
+//  17.  CO2 / AIR QUALITY / HUMIDITY
+//  18.  DIGITAL INPUTS       —  DI1-DI32
+//  19.  DIGITAL OUTPUTS      —  DO1-DO32
+//  20.  BUTTONS / SWITCHES   —  Wall panel inputs
+//  21.  PHONE / INTERCOM
+//  22.  ACCESS CONTROL       —  RFID / keycard
+//  23.  PYADS CONTROL        —  Django ↔ PLC interface
+//  24.  COMMUNICATION        —  ADS / Modbus / BACnet / KNX
+//  25.  ALARMS & ERRORS
+//  26.  SCHEDULES & TIMERS
+//  27.  BUILDING MODES / SCENES
+//  28.  ENERGY METERING
+//  29.  SOLAR / WEATHER
+//  30.  AUDIO / AV CONTROL
+//  31.  SECURITY
+//  32.  FIRE & SAFETY
+//  33.  MAINTENANCE & DIAGNOSTICS
+//  34.  LOGGING & HISTORY
+//  35.  PID CONTROLLERS
+//  36.  SYSTEM CONSTANTS
+// ═══════════════════════════════════════════════════════════════════════════════
+
+{attribute 'qualified_only'}
+VAR_GLOBAL
+
+	
+    bSwitchOn           AT %I* : BOOL;
+    stKL6821InData      AT %I* : ST_KL6821InData;
+    stKL6821OutData     AT %Q* : ST_KL6821OutData;
+	gLightOn         : BOOL; // Final output state
+    gButtonLightOn   AT %I* : BOOL; // Output from button POU
+    gMotionLightOn   AT %I* : BOOL; // Output from motion POU
+// ───────────────────────────────────────────────────────────────────────────────
+//  1.  SYSTEM / RUNTIME
+// ───────────────────────────────────────────────────────────────────────────────
+
+    nSystemCycleCount               : UDINT;                    // PLC scan counter, wraps at MAXDINT
+    nSystemTimestamp                : UDINT;                    // millisecond timestamp from system clock
+    dtSystemDateTime                : DATE_AND_TIME;            // full DT from Tc2_Utilities.F_GetSystemTime
+    sSystemDateTime                 : STRING(30);               // formatted for logging / Django
+    sSystemVersion                  : STRING(20) := '2.0.0';   // software version label
+
+    bFirstScan                      : BOOL := TRUE;             // TRUE for exactly one cycle on (re)start
+    bSystemRunning                  : BOOL;                     // set TRUE by MAIN when in RUN
+    bSystemInitDone                 : BOOL;                     // all POUs initialised
+    bEmergencyStop                  : BOOL;                     // E-stop — all outputs forced off
+    bManualOverride                 : BOOL;                     // disables all automatic logic globally
+    bSafeState                      : BOOL;                     // PLC in safe / degraded mode
+
+    nCPU_LoadPercent                : USINT;                    // task cycle load %
+    nCPU_Temperature                : INT;                      // °C — CX module internal temp
+    nRAM_UsedPercent                : USINT;
+
+    nTime_Hour                      : USINT;                    // 0-23, populated in MAIN
+    nTime_Minute                    : USINT;                    // 0-59
+    nTime_Second                    : USINT;                    // 0-59
+    nTime_Weekday                   : USINT;                    // 1=Mon … 7=Sun
+    nTime_Day                       : USINT;                    // 1-31
+    nTime_Month                     : USINT;                    // 1-12
+    nTime_Year                      : UINT;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  2.  DALI LIGHTING  —  Single-channel primary (POU_LIGHTS / POU_CONTROL)
+// ───────────────────────────────────────────────────────────────────────────────
+
+    // ── Commands (written by Django / POU_CONTROL) ──
+    nDimLevel                       : BYTE;                     // target 0-254 (0=off, 254=max)
+    nFadeTime                       : USINT := 4;               // DALI fade enum index (4≈2.0 s)
+    bLightTrigger                   : BOOL;                     // rising edge fires dimmer command
+    bLightOn                        : BOOL;                     // master on — initialises DALI bus
+    nDirectArcLevel                 : BYTE;                     // bypass fade for force_initialize
+
+    // ── Feedback ──
+    nActualLevel                    : BYTE;                     // hardware-reported DALI level
+    nActualPercent                  : USINT;                    // derived 0-100%
+    bSystemReady                    : BOOL;                     // bus initialised + ballast responding
+    bLightError                     : BOOL;                     // DALI ballast error
+    bCommandAck                     : BOOL;                     // command acknowledged by ballast
+    nDALIStatusByte                 : BYTE;                     // last DALI status byte
+    bDALI_BusOK                     : BOOL;                     // bus communication healthy
+    nDALI_BallastCount              : USINT;                    // number of ballasts responding
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  3.  DALI GROUPS  —  16 groups (0-15)
+// ───────────────────────────────────────────────────────────────────────────────
+
+    // Group 0 — Zone A  (Entrance / Reception)
+    nGroup0_Level                   : BYTE;
+    nGroup0_FadeTime                : USINT := 4;
+    bGroup0_Trigger                 : BOOL;
+    nGroup0_Actual                  : BYTE;
+    bGroup0_Error                   : BOOL;
+    bGroup0_On                      : BOOL;
+    nGroup0_Percent                 : USINT;
+    bGroup0_DaylightLinked          : BOOL := TRUE;
+    bGroup0_OccupancyLinked         : BOOL := TRUE;
+
+    // Group 1 — Zone B  (Open Office)
+    nGroup1_Level                   : BYTE;
+    nGroup1_FadeTime                : USINT := 4;
+    bGroup1_Trigger                 : BOOL;
+    nGroup1_Actual                  : BYTE;
+    bGroup1_Error                   : BOOL;
+    bGroup1_On                      : BOOL;
+    nGroup1_Percent                 : USINT;
+    bGroup1_DaylightLinked          : BOOL := TRUE;
+    bGroup1_OccupancyLinked         : BOOL := TRUE;
+
+    // Group 2 — Zone C  (Meeting Room 1)
+    nGroup2_Level                   : BYTE;
+    nGroup2_FadeTime                : USINT := 4;
+    bGroup2_Trigger                 : BOOL;
+    nGroup2_Actual                  : BYTE;
+    bGroup2_Error                   : BOOL;
+    bGroup2_On                      : BOOL;
+    nGroup2_Percent                 : USINT;
+    bGroup2_DaylightLinked          : BOOL := FALSE;
+    bGroup2_OccupancyLinked         : BOOL := TRUE;
+
+    // Group 3 — Zone D  (Meeting Room 2)
+    nGroup3_Level                   : BYTE;
+    nGroup3_FadeTime                : USINT := 4;
+    bGroup3_Trigger                 : BOOL;
+    nGroup3_Actual                  : BYTE;
+    bGroup3_Error                   : BOOL;
+    bGroup3_On                      : BOOL;
+    nGroup3_Percent                 : USINT;
+    bGroup3_DaylightLinked          : BOOL := FALSE;
+    bGroup3_OccupancyLinked         : BOOL := TRUE;
+
+    // Group 4 — Zone E  (Corridor North)
+    nGroup4_Level                   : BYTE;
+    nGroup4_FadeTime                : USINT := 4;
+    bGroup4_Trigger                 : BOOL;
+    nGroup4_Actual                  : BYTE;
+    bGroup4_Error                   : BOOL;
+    bGroup4_On                      : BOOL;
+    nGroup4_Percent                 : USINT;
+    bGroup4_DaylightLinked          : BOOL := FALSE;
+    bGroup4_OccupancyLinked         : BOOL := TRUE;
+
+    // Group 5 — Zone F  (Corridor South)
+    nGroup5_Level                   : BYTE;
+    nGroup5_FadeTime                : USINT := 4;
+    bGroup5_Trigger                 : BOOL;
+    nGroup5_Actual                  : BYTE;
+    bGroup5_Error                   : BOOL;
+    bGroup5_On                      : BOOL;
+    nGroup5_Percent                 : USINT;
+    bGroup5_DaylightLinked          : BOOL := FALSE;
+    bGroup5_OccupancyLinked         : BOOL := TRUE;
+
+    // Group 6 — Zone G  (Stairwell)
+    nGroup6_Level                   : BYTE;
+    nGroup6_FadeTime                : USINT := 4;
+    bGroup6_Trigger                 : BOOL;
+    nGroup6_Actual                  : BYTE;
+    bGroup6_Error                   : BOOL;
+    bGroup6_On                      : BOOL;
+    nGroup6_Percent                 : USINT;
+    bGroup6_DaylightLinked          : BOOL := FALSE;
+    bGroup6_OccupancyLinked         : BOOL := TRUE;
+
+    // Group 7 — Zone H  (WC / Toilets)
+    nGroup7_Level                   : BYTE;
+    nGroup7_FadeTime                : USINT := 4;
+    bGroup7_Trigger                 : BOOL;
+    nGroup7_Actual                  : BYTE;
+    bGroup7_Error                   : BOOL;
+    bGroup7_On                      : BOOL;
+    nGroup7_Percent                 : USINT;
+    bGroup7_DaylightLinked          : BOOL := FALSE;
+    bGroup7_OccupancyLinked         : BOOL := TRUE;
+
+    // Group 8 — Zone I  (Kitchen / Canteen)
+    nGroup8_Level                   : BYTE;
+    nGroup8_FadeTime                : USINT := 4;
+    bGroup8_Trigger                 : BOOL;
+    nGroup8_Actual                  : BYTE;
+    bGroup8_Error                   : BOOL;
+    bGroup8_On                      : BOOL;
+    nGroup8_Percent                 : USINT;
+    bGroup8_DaylightLinked          : BOOL := FALSE;
+    bGroup8_OccupancyLinked         : BOOL := TRUE;
+
+    // Group 9 — Zone J  (Server Room)
+    nGroup9_Level                   : BYTE;
+    nGroup9_FadeTime                : USINT := 4;
+    bGroup9_Trigger                 : BOOL;
+    nGroup9_Actual                  : BYTE;
+    bGroup9_Error                   : BOOL;
+    bGroup9_On                      : BOOL;
+    nGroup9_Percent                 : USINT;
+    bGroup9_DaylightLinked          : BOOL := FALSE;
+    bGroup9_OccupancyLinked         : BOOL := TRUE;
+
+    // Group 10 — Zone K
+    nGroup10_Level                  : BYTE;
+    nGroup10_FadeTime               : USINT := 4;
+    bGroup10_Trigger                : BOOL;
+    nGroup10_Actual                 : BYTE;
+    bGroup10_Error                  : BOOL;
+    bGroup10_On                     : BOOL;
+    nGroup10_Percent                : USINT;
+    bGroup10_DaylightLinked         : BOOL := TRUE;
+    bGroup10_OccupancyLinked        : BOOL := TRUE;
+
+    // Group 11 — Zone L
+    nGroup11_Level                  : BYTE;
+    nGroup11_FadeTime               : USINT := 4;
+    bGroup11_Trigger                : BOOL;
+    nGroup11_Actual                 : BYTE;
+    bGroup11_Error                  : BOOL;
+    bGroup11_On                     : BOOL;
+    nGroup11_Percent                : USINT;
+    bGroup11_DaylightLinked         : BOOL := TRUE;
+    bGroup11_OccupancyLinked        : BOOL := TRUE;
+
+    // Group 12 — Zone M
+    nGroup12_Level                  : BYTE;
+    nGroup12_FadeTime               : USINT := 4;
+    bGroup12_Trigger                : BOOL;
+    nGroup12_Actual                 : BYTE;
+    bGroup12_Error                  : BOOL;
+    bGroup12_On                     : BOOL;
+    nGroup12_Percent                : USINT;
+    bGroup12_DaylightLinked         : BOOL := FALSE;
+    bGroup12_OccupancyLinked        : BOOL := TRUE;
+
+    // Group 13 — Zone N
+    nGroup13_Level                  : BYTE;
+    nGroup13_FadeTime               : USINT := 4;
+    bGroup13_Trigger                : BOOL;
+    nGroup13_Actual                 : BYTE;
+    bGroup13_Error                  : BOOL;
+    bGroup13_On                     : BOOL;
+    nGroup13_Percent                : USINT;
+    bGroup13_DaylightLinked         : BOOL := FALSE;
+    bGroup13_OccupancyLinked        : BOOL := TRUE;
+
+    // Group 14 — Zone O
+    nGroup14_Level                  : BYTE;
+    nGroup14_FadeTime               : USINT := 4;
+    bGroup14_Trigger                : BOOL;
+    nGroup14_Actual                 : BYTE;
+    bGroup14_Error                  : BOOL;
+    bGroup14_On                     : BOOL;
+    nGroup14_Percent                : USINT;
+    bGroup14_DaylightLinked         : BOOL := FALSE;
+    bGroup14_OccupancyLinked        : BOOL := FALSE;
+
+    // Group 15 — Zone P  (Emergency / Exit)
+    nGroup15_Level                  : BYTE;
+    nGroup15_FadeTime               : USINT := 0;               // snap — no fade in emergency
+    bGroup15_Trigger                : BOOL;
+    nGroup15_Actual                 : BYTE;
+    bGroup15_Error                  : BOOL;
+    bGroup15_On                     : BOOL;
+    nGroup15_Percent                : USINT;
+    bGroup15_DaylightLinked         : BOOL := FALSE;
+    bGroup15_OccupancyLinked        : BOOL := FALSE;
+
+    // ── Broadcast ──
+    bDALI_BroadcastTrigger          : BOOL;
+    nDALI_BroadcastLevel            : BYTE;
+    nDALI_BroadcastFade             : USINT := 4;
+
+    // ── Group arrays for PyADS and HMI ──
+    nGroupLevels                    : ARRAY[0..15] OF BYTE;     // commanded levels
+    nGroupActuals                   : ARRAY[0..15] OF BYTE;     // reported actuals
+    nGroupPercents                  : ARRAY[0..15] OF USINT;    // derived %
+    bGroupErrors                    : ARRAY[0..15] OF BOOL;
+    bGroupOn                        : ARRAY[0..15] OF BOOL;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  4.  DALI SCENES  —  16 scenes (0-15)
+// ───────────────────────────────────────────────────────────────────────────────
+
+    bScene0_Recall                  : BOOL;     // Full On  (100%)
+    bScene1_Recall                  : BOOL;     // Work / Task  (80%)
+    bScene2_Recall                  : BOOL;     // Presentation / Meeting  (70%)
+    bScene3_Recall                  : BOOL;     // Warm / Relax  (40%)
+    bScene4_Recall                  : BOOL;     // Evening / Dim  (20%)
+    bScene5_Recall                  : BOOL;     // Night / Minimal  (5%)
+    bScene6_Recall                  : BOOL;     // Cleaning  (100% all zones)
+    bScene7_Recall                  : BOOL;     // Cinema / AV Dark  (5% perimeter)
+    bScene8_Recall                  : BOOL;     // Daylight Boost  (dynamic)
+    bScene9_Recall                  : BOOL;     // Emergency Evacuation  (max, instant)
+    bScene10_Recall                 : BOOL;     // User Custom 1
+    bScene11_Recall                 : BOOL;     // User Custom 2
+    bScene12_Recall                 : BOOL;     // User Custom 3
+    bScene13_Recall                 : BOOL;     // User Custom 4
+    bScene14_Recall                 : BOOL;     // Circadian Morning  (warm-up)
+    bScene15_Recall                 : BOOL;     // Circadian Evening  (wind-down)
+
+    nActiveScene                    : USINT := 255;             // 255 = none active
+    bScene_StoreActive              : BOOL;
+    nScene_StoreIndex               : USINT;
+
+    // Scene recall array — Django sets index, PLC fires
+    bSceneRecall                    : ARRAY[0..15] OF BOOL;
+    nSceneLastRecalled              : USINT := 255;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  5.  DALI BALLASTS  —  Individual addressing (short address 0-63)
+//      Used by POU_LIGHTS for commissioning, fault isolation, arc power
+// ───────────────────────────────────────────────────────────────────────────────
+
+    // Individual ballast query target
+    nBallast_QueryAddress           : USINT;                    // 0-63
+    nBallast_QueryActual            : BYTE;                     // returned actual level
+    bBallast_QueryTrigger           : BOOL;
+
+    // Individual arc power command
+    nBallast_CmdAddress             : USINT;
+    nBallast_CmdLevel               : BYTE;
+    bBallast_CmdTrigger             : BOOL;
+
+    // Ballast fault scan
+    bBallast_ScanTrigger            : BOOL;
+    nBallast_ScanProgress           : USINT;                    // 0-63 during scan
+    bBallast_ScanDone               : BOOL;
+    bBallast_Fault                  : ARRAY[0..63] OF BOOL;     // per-ballast fault map
+    nBallast_FaultCount             : USINT;
+
+    // Ballast group membership (read back from hardware)
+    nBallast_GroupMembership        : ARRAY[0..63] OF BYTE;     // bitmask of groups 0-7
+
+    // Commissioning
+    bDALI_Initialise                : BOOL;                     // trigger bus initialise
+    bDALI_Randomise                 : BOOL;
+    bDALI_Programme                 : BOOL;
+    nDALI_CommissionStep            : USINT;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  6.  CURTAINS / BLINDS  —  8 channels + global
+// ───────────────────────────────────────────────────────────────────────────────
+
+    // ── Channel 1 ──
+    bCurtain1_Up                    : BOOL;
+    bCurtain1_Down                  : BOOL;
+    bCurtain1_Stop                  : BOOL;
+    bCurtain1_FullOpen              : BOOL;
+    bCurtain1_FullClose             : BOOL;
+    nCurtain1_Position              : USINT;                    // 0=closed  100=open
+    nCurtain1_TiltAngle             : USINT;                    // 0-90° for venetian
+    bCurtain1_Moving                : BOOL;
+    bCurtain1_Error                 : BOOL;
+    bCurtain1_LimitUp               : BOOL;
+    bCurtain1_LimitDown             : BOOL;
+    bCurtain1_AutoMode              : BOOL := TRUE;
+    nCurtain1_MoveTime              : UINT := 30;               // seconds full travel
+    bCurtain1_External              : BOOL := TRUE;             // external = wind/rain protected
+
+    // ── Channel 2 ──
+    bCurtain2_Up                    : BOOL;
+    bCurtain2_Down                  : BOOL;
+    bCurtain2_Stop                  : BOOL;
+    bCurtain2_FullOpen              : BOOL;
+    bCurtain2_FullClose             : BOOL;
+    nCurtain2_Position              : USINT;
+    nCurtain2_TiltAngle             : USINT;
+    bCurtain2_Moving                : BOOL;
+    bCurtain2_Error                 : BOOL;
+    bCurtain2_LimitUp               : BOOL;
+    bCurtain2_LimitDown             : BOOL;
+    bCurtain2_AutoMode              : BOOL := TRUE;
+    nCurtain2_MoveTime              : UINT := 30;
+    bCurtain2_External              : BOOL := TRUE;
+
+    // ── Channel 3 ──
+    bCurtain3_Up                    : BOOL;
+    bCurtain3_Down                  : BOOL;
+    bCurtain3_Stop                  : BOOL;
+    bCurtain3_FullOpen              : BOOL;
+    bCurtain3_FullClose             : BOOL;
+    nCurtain3_Position              : USINT;
+    nCurtain3_TiltAngle             : USINT;
+    bCurtain3_Moving                : BOOL;
+    bCurtain3_Error                 : BOOL;
+    bCurtain3_LimitUp               : BOOL;
+    bCurtain3_LimitDown             : BOOL;
+    bCurtain3_AutoMode              : BOOL := TRUE;
+    nCurtain3_MoveTime              : UINT := 30;
+    bCurtain3_External              : BOOL := TRUE;
+
+    // ── Channel 4 ──
+    bCurtain4_Up                    : BOOL;
+    bCurtain4_Down                  : BOOL;
+    bCurtain4_Stop                  : BOOL;
+    bCurtain4_FullOpen              : BOOL;
+    bCurtain4_FullClose             : BOOL;
+    nCurtain4_Position              : USINT;
+    nCurtain4_TiltAngle             : USINT;
+    bCurtain4_Moving                : BOOL;
+    bCurtain4_Error                 : BOOL;
+    bCurtain4_LimitUp               : BOOL;
+    bCurtain4_LimitDown             : BOOL;
+    bCurtain4_AutoMode              : BOOL := TRUE;
+    nCurtain4_MoveTime              : UINT := 30;
+    bCurtain4_External              : BOOL := FALSE;
+
+    // ── Channel 5 ──
+    bCurtain5_Up                    : BOOL;
+    bCurtain5_Down                  : BOOL;
+    bCurtain5_Stop                  : BOOL;
+    bCurtain5_FullOpen              : BOOL;
+    bCurtain5_FullClose             : BOOL;
+    nCurtain5_Position              : USINT;
+    nCurtain5_TiltAngle             : USINT;
+    bCurtain5_Moving                : BOOL;
+    bCurtain5_Error                 : BOOL;
+    bCurtain5_LimitUp               : BOOL;
+    bCurtain5_LimitDown             : BOOL;
+    bCurtain5_AutoMode              : BOOL := TRUE;
+    nCurtain5_MoveTime              : UINT := 30;
+    bCurtain5_External              : BOOL := FALSE;
+
+    // ── Channel 6 ──
+    bCurtain6_Up                    : BOOL;
+    bCurtain6_Down                  : BOOL;
+    bCurtain6_Stop                  : BOOL;
+    bCurtain6_FullOpen              : BOOL;
+    bCurtain6_FullClose             : BOOL;
+    nCurtain6_Position              : USINT;
+    nCurtain6_TiltAngle             : USINT;
+    bCurtain6_Moving                : BOOL;
+    bCurtain6_Error                 : BOOL;
+    bCurtain6_LimitUp               : BOOL;
+    bCurtain6_LimitDown             : BOOL;
+    bCurtain6_AutoMode              : BOOL := TRUE;
+    nCurtain6_MoveTime              : UINT := 30;
+    bCurtain6_External              : BOOL := FALSE;
+
+    // ── Channel 7 ──
+    bCurtain7_Up                    : BOOL;
+    bCurtain7_Down                  : BOOL;
+    bCurtain7_Stop                  : BOOL;
+    bCurtain7_FullOpen              : BOOL;
+    bCurtain7_FullClose             : BOOL;
+    nCurtain7_Position              : USINT;
+    nCurtain7_TiltAngle             : USINT;
+    bCurtain7_Moving                : BOOL;
+    bCurtain7_Error                 : BOOL;
+    bCurtain7_LimitUp               : BOOL;
+    bCurtain7_LimitDown             : BOOL;
+    bCurtain7_AutoMode              : BOOL := TRUE;
+    nCurtain7_MoveTime              : UINT := 25;
+    bCurtain7_External              : BOOL := FALSE;
+
+    // ── Channel 8 ──
+    bCurtain8_Up                    : BOOL;
+    bCurtain8_Down                  : BOOL;
+    bCurtain8_Stop                  : BOOL;
+    bCurtain8_FullOpen              : BOOL;
+    bCurtain8_FullClose             : BOOL;
+    nCurtain8_Position              : USINT;
+    nCurtain8_TiltAngle             : USINT;
+    bCurtain8_Moving                : BOOL;
+    bCurtain8_Error                 : BOOL;
+    bCurtain8_LimitUp               : BOOL;
+    bCurtain8_LimitDown             : BOOL;
+    bCurtain8_AutoMode              : BOOL := TRUE;
+    nCurtain8_MoveTime              : UINT := 25;
+    bCurtain8_External              : BOOL := FALSE;
+
+    // ── Global curtain commands ──
+    bAllCurtains_Up                 : BOOL;
+    bAllCurtains_Down               : BOOL;
+    bAllCurtains_Stop               : BOOL;
+    bAllCurtains_FullOpen           : BOOL;
+    bAllCurtains_FullClose          : BOOL;
+
+    // ── Environmental alarms ──
+    bCurtain_WindAlarm              : BOOL;                     // auto-retract external blinds
+    rCurtain_WindSpeed              : REAL;                     // m/s from weather station
+    rCurtain_WindThreshold          : REAL := 12.0;            // m/s → alarm
+    bCurtain_RainAlarm              : BOOL;
+    bCurtain_FrostAlarm             : BOOL;
+
+    // ── Sun tracking ──
+    nCurtain_SunPosition            : USINT;                    // 0-100%
+    bCurtain_SunTrackingEnable      : BOOL;
+    rCurtain_SunAzimuth             : REAL;                     // degrees
+    rCurtain_SunElevation           : REAL;                     // degrees
+    rCurtain_SunIlluminance         : REAL;                     // lux — from exterior sensor
+    rCurtain_SunThreshold           : REAL := 50000.0;         // lux → auto-close
+
+    // ── Position arrays ──
+    nCurtainPositions               : ARRAY[1..8] OF USINT;
+    bCurtainErrors                  : ARRAY[1..8] OF BOOL;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  7.  FANS / VENTILATION  —  4 channels + global
+// ───────────────────────────────────────────────────────────────────────────────
+
+    // ── Fan 1  (Supply Air) ──
+    bFan1_Run                       : BOOL;
+    bFan1_Stop                      : BOOL;
+    nFan1_SpeedSetpoint             : USINT;                    // 0-100%
+    nFan1_SpeedActual               : USINT;
+    nFan1_SpeedRaw                  : INT;                      // raw AO counts
+    bFan1_Running                   : BOOL;
+    bFan1_Fault                     : BOOL;
+    bFan1_AutoMode                  : BOOL := TRUE;
+    nFan1_MinSpeed                  : USINT := 20;
+    nFan1_MaxSpeed                  : USINT := 100;
+    nFan1_NightSpeed                : USINT := 30;
+    nFan1_BoostSpeed                : USINT := 100;
+    nFan1_RunHours                  : UDINT;
+    bFan1_FilterDirty               : BOOL;
+    nFan1_FilterHours               : UDINT;
+    nFan1_FilterThreshold           : UDINT := 4380;            // 6 months
+
+    // ── Fan 2  (Exhaust Air) ──
+    bFan2_Run                       : BOOL;
+    bFan2_Stop                      : BOOL;
+    nFan2_SpeedSetpoint             : USINT;
+    nFan2_SpeedActual               : USINT;
+    nFan2_SpeedRaw                  : INT;
+    bFan2_Running                   : BOOL;
+    bFan2_Fault                     : BOOL;
+    bFan2_AutoMode                  : BOOL := TRUE;
+    nFan2_MinSpeed                  : USINT := 20;
+    nFan2_MaxSpeed                  : USINT := 100;
+    nFan2_NightSpeed                : USINT := 30;
+    nFan2_BoostSpeed                : USINT := 100;
+    nFan2_RunHours                  : UDINT;
+    bFan2_FilterDirty               : BOOL;
+    nFan2_FilterHours               : UDINT;
+    nFan2_FilterThreshold           : UDINT := 4380;
+
+    // ── Fan 3  (Extract Toilet / WC) ──
+    bFan3_Run                       : BOOL;
+    bFan3_Stop                      : BOOL;
+    nFan3_SpeedSetpoint             : USINT;
+    nFan3_SpeedActual               : USINT;
+    nFan3_SpeedRaw                  : INT;
+    bFan3_Running                   : BOOL;
+    bFan3_Fault                     : BOOL;
+    bFan3_AutoMode                  : BOOL := TRUE;
+    nFan3_MinSpeed                  : USINT := 30;
+    nFan3_MaxSpeed                  : USINT := 100;
+    nFan3_NightSpeed                : USINT := 40;
+    nFan3_BoostSpeed                : USINT := 100;
+    nFan3_RunHours                  : UDINT;
+    bFan3_FilterDirty               : BOOL;
+    nFan3_FilterHours               : UDINT;
+    nFan3_FilterThreshold           : UDINT := 4380;
+
+    // ── Fan 4  (Server Room Cooling) ──
+    bFan4_Run                       : BOOL;
+    bFan4_Stop                      : BOOL;
+    nFan4_SpeedSetpoint             : USINT;
+    nFan4_SpeedActual               : USINT;
+    nFan4_SpeedRaw                  : INT;
+    bFan4_Running                   : BOOL;
+    bFan4_Fault                     : BOOL;
+    bFan4_AutoMode                  : BOOL := TRUE;
+    nFan4_MinSpeed                  : USINT := 40;
+    nFan4_MaxSpeed                  : USINT := 100;
+    nFan4_NightSpeed                : USINT := 50;
+    nFan4_BoostSpeed                : USINT := 100;
+    nFan4_RunHours                  : UDINT;
+    bFan4_FilterDirty               : BOOL;
+    nFan4_FilterHours               : UDINT;
+    nFan4_FilterThreshold           : UDINT := 2190;            // 3 months — server room
+
+    // ── Global ventilation ──
+    bVentilation_NightCooling       : BOOL;
+    bVentilation_BoostMode          : BOOL;
+    bVentilation_FireMode           : BOOL;                     // shuts ALL fans on fire alarm
+    bVentilation_FrostProtect       : BOOL;                     // prevents freezing of AHU coil
+    nVentilation_CO2Setpoint        : INT := 800;               // ppm → PID target
+    nVentilation_CO2Actual          : INT;                      // highest zone reading
+    rVentilation_SupplyTemp         : REAL;
+    rVentilation_ExhaustTemp        : REAL;
+    rVentilation_HeatRecovery       : REAL;                     // % efficiency
+    bVentilation_BypassOpen         : BOOL;                     // summer bypass damper
+
+    // Fan speed arrays
+    nFanSpeedSetpoints              : ARRAY[1..4] OF USINT;
+    nFanSpeedActuals                : ARRAY[1..4] OF USINT;
+    bFanFaults                      : ARRAY[1..4] OF BOOL;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  8.  HVAC / VALVES  —  8 zones + global
+// ───────────────────────────────────────────────────────────────────────────────
+
+    // ── Zone 1 ──
+    rHVAC1_TempSetpoint             : REAL := 21.0;
+    rHVAC1_TempActual               : REAL;
+    nHVAC1_ValvePosition            : USINT;                    // 0-100%
+    bHVAC1_HeatingOn                : BOOL;
+    bHVAC1_CoolingOn                : BOOL;
+    bHVAC1_AutoMode                 : BOOL := TRUE;
+    bHVAC1_Window_Interlock         : BOOL;
+    rHVAC1_DeadbandHeat             : REAL := 0.5;
+    rHVAC1_DeadbandCool             : REAL := 0.5;
+    nHVAC1_ValveCycles              : UDINT;
+
+    // ── Zone 2 ──
+    rHVAC2_TempSetpoint             : REAL := 21.0;
+    rHVAC2_TempActual               : REAL;
+    nHVAC2_ValvePosition            : USINT;
+    bHVAC2_HeatingOn                : BOOL;
+    bHVAC2_CoolingOn                : BOOL;
+    bHVAC2_AutoMode                 : BOOL := TRUE;
+    bHVAC2_Window_Interlock         : BOOL;
+    rHVAC2_DeadbandHeat             : REAL := 0.5;
+    rHVAC2_DeadbandCool             : REAL := 0.5;
+    nHVAC2_ValveCycles              : UDINT;
+
+    // ── Zone 3 ──
+    rHVAC3_TempSetpoint             : REAL := 21.0;
+    rHVAC3_TempActual               : REAL;
+    nHVAC3_ValvePosition            : USINT;
+    bHVAC3_HeatingOn                : BOOL;
+    bHVAC3_CoolingOn                : BOOL;
+    bHVAC3_AutoMode                 : BOOL := TRUE;
+    bHVAC3_Window_Interlock         : BOOL;
+    rHVAC3_DeadbandHeat             : REAL := 0.5;
+    rHVAC3_DeadbandCool             : REAL := 0.5;
+    nHVAC3_ValveCycles              : UDINT;
+
+    // ── Zone 4 ──
+    rHVAC4_TempSetpoint             : REAL := 21.0;
+    rHVAC4_TempActual               : REAL;
+    nHVAC4_ValvePosition            : USINT;
+    bHVAC4_HeatingOn                : BOOL;
+    bHVAC4_CoolingOn                : BOOL;
+    bHVAC4_AutoMode                 : BOOL := TRUE;
+    bHVAC4_Window_Interlock         : BOOL;
+    rHVAC4_DeadbandHeat             : REAL := 0.5;
+    rHVAC4_DeadbandCool             : REAL := 0.5;
+    nHVAC4_ValveCycles              : UDINT;
+
+    // ── Zone 5 ──
+    rHVAC5_TempSetpoint             : REAL := 21.0;
+    rHVAC5_TempActual               : REAL;
+    nHVAC5_ValvePosition            : USINT;
+    bHVAC5_HeatingOn                : BOOL;
+    bHVAC5_CoolingOn                : BOOL;
+    bHVAC5_AutoMode                 : BOOL := TRUE;
+    bHVAC5_Window_Interlock         : BOOL;
+    rHVAC5_DeadbandHeat             : REAL := 0.5;
+    rHVAC5_DeadbandCool             : REAL := 0.5;
+    nHVAC5_ValveCycles              : UDINT;
+
+    // ── Zone 6 ──
+    rHVAC6_TempSetpoint             : REAL := 21.0;
+    rHVAC6_TempActual               : REAL;
+    nHVAC6_ValvePosition            : USINT;
+    bHVAC6_HeatingOn                : BOOL;
+    bHVAC6_CoolingOn                : BOOL;
+    bHVAC6_AutoMode                 : BOOL := TRUE;
+    bHVAC6_Window_Interlock         : BOOL;
+    rHVAC6_DeadbandHeat             : REAL := 0.5;
+    rHVAC6_DeadbandCool             : REAL := 0.5;
+    nHVAC6_ValveCycles              : UDINT;
+
+    // ── Zone 7 ──
+    rHVAC7_TempSetpoint             : REAL := 21.0;
+    rHVAC7_TempActual               : REAL;
+    nHVAC7_ValvePosition            : USINT;
+    bHVAC7_HeatingOn                : BOOL;
+    bHVAC7_CoolingOn                : BOOL;
+    bHVAC7_AutoMode                 : BOOL := TRUE;
+    bHVAC7_Window_Interlock         : BOOL;
+    rHVAC7_DeadbandHeat             : REAL := 0.5;
+    rHVAC7_DeadbandCool             : REAL := 0.5;
+    nHVAC7_ValveCycles              : UDINT;
+
+    // ── Zone 8 ──
+    rHVAC8_TempSetpoint             : REAL := 21.0;
+    rHVAC8_TempActual               : REAL;
+    nHVAC8_ValvePosition            : USINT;
+    bHVAC8_HeatingOn                : BOOL;
+    bHVAC8_CoolingOn                : BOOL;
+    bHVAC8_AutoMode                 : BOOL := TRUE;
+    bHVAC8_Window_Interlock         : BOOL;
+    rHVAC8_DeadbandHeat             : REAL := 0.5;
+    rHVAC8_DeadbandCool             : REAL := 0.5;
+    nHVAC8_ValveCycles              : UDINT;
+
+    // ── Global HVAC ──
+    rHVAC_OutdoorTemp               : REAL;
+    rHVAC_SetbackTemp               : REAL := 17.0;            // unoccupied setback °C
+    rHVAC_SetbackCoolTemp           : REAL := 28.0;            // unoccupied cooling setback °C
+    bHVAC_OccupancyMode             : BOOL;
+    bHVAC_EcoMode                   : BOOL;
+    bHVAC_FrostProtection           : BOOL;
+    rHVAC_FrostThreshold            : REAL := 5.0;
+    bHVAC_SummerMode                : BOOL;
+    bHVAC_WinterMode                : BOOL;
+    rHVAC_ChangeoverTemp            : REAL := 18.0;            // outdoor °C — heat/cool switchover
+
+    // Boiler / chiller plant
+    bBoiler_Run                     : BOOL;
+    bBoiler_Fault                   : BOOL;
+    rBoiler_FlowTemp                : REAL;
+    rBoiler_ReturnTemp              : REAL;
+    bChiller_Run                    : BOOL;
+    bChiller_Fault                  : BOOL;
+    rChiller_FlowTemp               : REAL;
+    bHeatPump_Run                   : BOOL;
+    bHeatPump_Fault                 : BOOL;
+
+    // HVAC arrays
+    rHVAC_TempSetpoints             : ARRAY[1..8] OF REAL;
+    rHVAC_TempActuals               : ARRAY[1..8] OF REAL;
+    nHVAC_ValvePositions            : ARRAY[1..8] OF USINT;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  9.  FLOOR HEATING  —  4 zones
+// ───────────────────────────────────────────────────────────────────────────────
+
+    rFloor1_TempSetpoint            : REAL := 22.0;
+    rFloor1_TempActual              : REAL;
+    bFloor1_ValveOpen               : BOOL;
+    bFloor1_AutoMode                : BOOL := TRUE;
+
+    rFloor2_TempSetpoint            : REAL := 22.0;
+    rFloor2_TempActual              : REAL;
+    bFloor2_ValveOpen               : BOOL;
+    bFloor2_AutoMode                : BOOL := TRUE;
+
+    rFloor3_TempSetpoint            : REAL := 22.0;
+    rFloor3_TempActual              : REAL;
+    bFloor3_ValveOpen               : BOOL;
+    bFloor3_AutoMode                : BOOL := TRUE;
+
+    rFloor4_TempSetpoint            : REAL := 22.0;
+    rFloor4_TempActual              : REAL;
+    bFloor4_ValveOpen               : BOOL;
+    bFloor4_AutoMode                : BOOL := TRUE;
+
+    rFloorHeating_SupplyTemp        : REAL;
+    rFloorHeating_MaxSupply         : REAL := 45.0;            // °C safety limit
+    bFloorHeating_Pump              : BOOL;
+    bFloorHeating_Fault             : BOOL;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  10.  ANALOG INPUTS  —  AI1-AI16 raw + scaled
+// ───────────────────────────────────────────────────────────────────────────────
+
+    nAI1_Raw                        : INT;
+    nAI2_Raw                        : INT;
+    nAI3_Raw                        : INT;
+    nAI4_Raw                        : INT;
+    nAI5_Raw                        : INT;
+    nAI6_Raw                        : INT;
+    nAI7_Raw                        : INT;
+    nAI8_Raw                        : INT;
+    nAI9_Raw                        : INT;
+    nAI10_Raw                       : INT;
+    nAI11_Raw                       : INT;
+    nAI12_Raw                       : INT;
+    nAI13_Raw                       : INT;
+    nAI14_Raw                       : INT;
+    nAI15_Raw                       : INT;
+    nAI16_Raw                       : INT;
+
+    rAI1_Scaled                     : REAL;
+    rAI2_Scaled                     : REAL;
+    rAI3_Scaled                     : REAL;
+    rAI4_Scaled                     : REAL;
+    rAI5_Scaled                     : REAL;
+    rAI6_Scaled                     : REAL;
+    rAI7_Scaled                     : REAL;
+    rAI8_Scaled                     : REAL;
+    rAI9_Scaled                     : REAL;
+    rAI10_Scaled                    : REAL;
+    rAI11_Scaled                    : REAL;
+    rAI12_Scaled                    : REAL;
+    rAI13_Scaled                    : REAL;
+    rAI14_Scaled                    : REAL;
+    rAI15_Scaled                    : REAL;
+    rAI16_Scaled                    : REAL;
+
+    bAI1_Fault                      : BOOL;
+    bAI2_Fault                      : BOOL;
+    bAI3_Fault                      : BOOL;
+    bAI4_Fault                      : BOOL;
+    bAI5_Fault                      : BOOL;
+    bAI6_Fault                      : BOOL;
+    bAI7_Fault                      : BOOL;
+    bAI8_Fault                      : BOOL;
+    bAI9_Fault                      : BOOL;
+    bAI10_Fault                     : BOOL;
+    bAI11_Fault                     : BOOL;
+    bAI12_Fault                     : BOOL;
+    bAI13_Fault                     : BOOL;
+    bAI14_Fault                     : BOOL;
+    bAI15_Fault                     : BOOL;
+    bAI16_Fault                     : BOOL;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  11.  ANALOG OUTPUTS  —  AO1-AO16 raw + scaled
+// ───────────────────────────────────────────────────────────────────────────────
+
+    nAO1_Raw                        : INT;
+    nAO2_Raw                        : INT;
+    nAO3_Raw                        : INT;
+    nAO4_Raw                        : INT;
+    nAO5_Raw                        : INT;
+    nAO6_Raw                        : INT;
+    nAO7_Raw                        : INT;
+    nAO8_Raw                        : INT;
+    nAO9_Raw                        : INT;
+    nAO10_Raw                       : INT;
+    nAO11_Raw                       : INT;
+    nAO12_Raw                       : INT;
+    nAO13_Raw                       : INT;
+    nAO14_Raw                       : INT;
+    nAO15_Raw                       : INT;
+    nAO16_Raw                       : INT;
+
+    rAO1_Scaled                     : REAL;
+    rAO2_Scaled                     : REAL;
+    rAO3_Scaled                     : REAL;
+    rAO4_Scaled                     : REAL;
+    rAO5_Scaled                     : REAL;
+    rAO6_Scaled                     : REAL;
+    rAO7_Scaled                     : REAL;
+    rAO8_Scaled                     : REAL;
+    rAO9_Scaled                     : REAL;
+    rAO10_Scaled                    : REAL;
+    rAO11_Scaled                    : REAL;
+    rAO12_Scaled                    : REAL;
+    rAO13_Scaled                    : REAL;
+    rAO14_Scaled                    : REAL;
+    rAO15_Scaled                    : REAL;
+    rAO16_Scaled                    : REAL;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  12.  SENSORS — Occupancy / PIR  (8 sensors)
+// ───────────────────────────────────────────────────────────────────────────────
+
+    bPIR1_Occupied                  : BOOL;    // Zone A
+    bPIR2_Occupied                  : BOOL;    // Zone B
+    bPIR3_Occupied                  : BOOL;    // Zone C
+    bPIR4_Occupied                  : BOOL;    // Zone D
+    bPIR5_Occupied                  : BOOL;    // Zone E
+    bPIR6_Occupied                  : BOOL;    // Zone F
+    bPIR7_Occupied                  : BOOL;    // Zone G
+    bPIR8_Occupied                  : BOOL;    // Zone H
+
+    // Hold timers (seconds, set via HMI or Django)
+    nPIR1_HoldTime                  : UINT := 300;
+    nPIR2_HoldTime                  : UINT := 300;
+    nPIR3_HoldTime                  : UINT := 600;
+    nPIR4_HoldTime                  : UINT := 600;
+    nPIR5_HoldTime                  : UINT := 180;
+    nPIR6_HoldTime                  : UINT := 180;
+    nPIR7_HoldTime                  : UINT := 180;
+    nPIR8_HoldTime                  : UINT := 120;
+
+    // Last motion timestamps
+    nPIR1_LastMotion                : UDINT;
+    nPIR2_LastMotion                : UDINT;
+    nPIR3_LastMotion                : UDINT;
+    nPIR4_LastMotion                : UDINT;
+    nPIR5_LastMotion                : UDINT;
+    nPIR6_LastMotion                : UDINT;
+    nPIR7_LastMotion                : UDINT;
+    nPIR8_LastMotion                : UDINT;
+
+    // Sensor fault / tamper
+    bPIR1_Fault                     : BOOL;
+    bPIR2_Fault                     : BOOL;
+    bPIR3_Fault                     : BOOL;
+    bPIR4_Fault                     : BOOL;
+    bPIR5_Fault                     : BOOL;
+    bPIR6_Fault                     : BOOL;
+    bPIR7_Fault                     : BOOL;
+    bPIR8_Fault                     : BOOL;
+
+    // Building-level derived
+    bBuilding_Occupied              : BOOL;                     // OR of all zones
+    bAnyZone_Occupied               : BOOL;
+    nOccupied_ZoneCount             : USINT;                    // how many zones currently occupied
+    bOccupancy_Array                : ARRAY[1..8] OF BOOL;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  13.  SENSORS — Lux / Daylight
+// ───────────────────────────────────────────────────────────────────────────────
+
+    rLux1_Value                     : REAL;    // Zone A — lux
+    rLux2_Value                     : REAL;    // Zone B
+    rLux3_Value                     : REAL;    // Zone C (near window)
+    rLux4_Value                     : REAL;    // Exterior / roof
+
+    rLux1_Setpoint                  : REAL := 500.0;
+    rLux2_Setpoint                  : REAL := 500.0;
+    rLux3_Setpoint                  : REAL := 300.0;
+    rLux4_Setpoint                  : REAL := 10000.0;
+
+    bLux1_Fault                     : BOOL;
+    bLux2_Fault                     : BOOL;
+    bLux3_Fault                     : BOOL;
+    bLux4_Fault                     : BOOL;
+
+    bLux_DaylightHarvesting         : BOOL := TRUE;
+    rLux_DaylightOverrideThreshold  : REAL := 800.0;            // lux → reduce artificial light
+    nLux_DaylightTrimStep           : USINT := 5;               // % trim per control cycle
+
+    // Circadian / colour temperature  (tunable white DALI-2 if present)
+    bCircadian_Enable               : BOOL := FALSE;
+    nCircadian_ColorTemp            : UINT := 4000;             // Kelvin
+    nCircadian_Sunrise              : UINT := 420;              // minutes from midnight  07:00
+    nCircadian_Sunset               : UINT := 1080;             // minutes from midnight  18:00
+    nCircadian_WarmTemp             : UINT := 2700;             // Kelvin at evening
+    nCircadian_CoolTemp             : UINT := 6500;             // Kelvin at midday
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  14.  SENSORS — Door contacts  (8 doors, TRUE = open)
+// ───────────────────────────────────────────────────────────────────────────────
+
+    bDoor1_Open                     : BOOL;    // Main entrance
+    bDoor2_Open                     : BOOL;    // Side entrance
+    bDoor3_Open                     : BOOL;    // Office 1
+    bDoor4_Open                     : BOOL;    // Office 2
+    bDoor5_Open                     : BOOL;    // Meeting Room 1
+    bDoor6_Open                     : BOOL;    // Meeting Room 2
+    bDoor7_Open                     : BOOL;    // Server Room
+    bDoor8_Open                     : BOOL;    // Emergency exit
+
+    nDoor1_OpenCount                : UDINT;   // event counters
+    nDoor2_OpenCount                : UDINT;
+    nDoor3_OpenCount                : UDINT;
+    nDoor4_OpenCount                : UDINT;
+    nDoor5_OpenCount                : UDINT;
+    nDoor6_OpenCount                : UDINT;
+    nDoor7_OpenCount                : UDINT;
+    nDoor8_OpenCount                : UDINT;
+
+    nDoor7_OpenDuration             : UINT;    // seconds — server room door timer
+    rDoor7_MaxOpenTime              : REAL := 30.0;             // seconds before alarm
+    bDoor7_OpenTooLong              : BOOL;
+
+    bAnyDoor_Open                   : BOOL;
+    bDoors_Array                    : ARRAY[1..8] OF BOOL;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  15.  SENSORS — Window contacts  (8 windows, TRUE = open)
+// ───────────────────────────────────────────────────────────────────────────────
+
+    bWindow1_Open                   : BOOL;
+    bWindow2_Open                   : BOOL;
+    bWindow3_Open                   : BOOL;
+    bWindow4_Open                   : BOOL;
+    bWindow5_Open                   : BOOL;
+    bWindow6_Open                   : BOOL;
+    bWindow7_Open                   : BOOL;
+    bWindow8_Open                   : BOOL;
+
+    bAnyWindow_Open                 : BOOL;                     // HVAC interlock trigger
+    nWindowOpen_Count               : USINT;
+    bWindows_Array                  : ARRAY[1..8] OF BOOL;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  16.  TEMPERATURE SENSORS
+// ───────────────────────────────────────────────────────────────────────────────
+
+    rTemp1_Zone                     : REAL;    // Zone A  °C
+    rTemp2_Zone                     : REAL;    // Zone B
+    rTemp3_Zone                     : REAL;    // Zone C
+    rTemp4_Zone                     : REAL;    // Zone D
+    rTemp5_Zone                     : REAL;    // Zone E
+    rTemp6_Zone                     : REAL;    // Zone F
+    rTemp7_Zone                     : REAL;    // Zone G  Server Room
+    rTemp8_Zone                     : REAL;    // Zone H
+
+    rTemp_SupplyAir                 : REAL;
+    rTemp_ReturnAir                 : REAL;
+    rTemp_Outdoor                   : REAL;
+    rTemp_FloorHeating              : REAL;
+    rTemp_DHW                       : REAL;                     // domestic hot water °C
+
+    bTemp1_Fault                    : BOOL;
+    bTemp2_Fault                    : BOOL;
+    bTemp3_Fault                    : BOOL;
+    bTemp4_Fault                    : BOOL;
+    bTemp5_Fault                    : BOOL;
+    bTemp6_Fault                    : BOOL;
+    bTemp7_Fault                    : BOOL;
+    bTemp8_Fault                    : BOOL;
+
+    rTemp_ServerRoom_Max            : REAL := 30.0;
+    bTemp_ServerRoom_Alarm          : BOOL;
+    bTemp_ServerRoom_Critical       : BOOL;
+    rTemp_ServerRoom_Critical       : REAL := 35.0;
+
+    rTemps_Array                    : ARRAY[1..8] OF REAL;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  17.  CO2 / AIR QUALITY / HUMIDITY
+// ───────────────────────────────────────────────────────────────────────────────
+
+    nCO2_Zone1                      : INT;     // ppm
+    nCO2_Zone2                      : INT;
+    nCO2_Zone3                      : INT;
+    nCO2_Zone4                      : INT;
+    nCO2_Max                        : INT;     // highest across all zones
+
+    rVOC_Zone1                      : REAL;    // ppb
+    rVOC_Zone2                      : REAL;
+    rVOC_Zone3                      : REAL;
+    rVOC_Zone4                      : REAL;
+
+    rHumidity_Zone1                 : REAL;    // %RH
+    rHumidity_Zone2                 : REAL;
+    rHumidity_Zone3                 : REAL;
+    rHumidity_Zone4                 : REAL;
+
+    bHumidity1_Fault                : BOOL;
+    bHumidity2_Fault                : BOOL;
+    bHumidity3_Fault                : BOOL;
+    bHumidity4_Fault                : BOOL;
+
+    rHumidity_SetpointMin           : REAL := 40.0;            // %RH
+    rHumidity_SetpointMax           : REAL := 60.0;
+    bHumidifier_Run                 : BOOL;
+    bDehumidifier_Run               : BOOL;
+
+    nCO2_AlarmThreshold             : INT := 1200;             // ppm → boost
+    nCO2_WarningThreshold           : INT := 900;
+    nCO2_CriticalThreshold          : INT := 1500;
+
+    bCO2_Zone1_Alarm                : BOOL;
+    bCO2_Zone2_Alarm                : BOOL;
+    bCO2_Zone3_Alarm                : BOOL;
+    bCO2_Zone4_Alarm                : BOOL;
+
+    rPM25_Zone1                     : REAL;    // µg/m³ fine particulate
+    rPM25_Zone2                     : REAL;
+    rPM10_Zone1                     : REAL;
+    rPM10_Zone2                     : REAL;
+
+    nAQI_Zone1                      : USINT;   // Air Quality Index 0-500
+    nAQI_Zone2                      : USINT;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  18.  DIGITAL INPUTS  —  DI1-DI32
+// ───────────────────────────────────────────────────────────────────────────────
+
+    bDI1                            : BOOL;
+    bDI2                            : BOOL;
+    bDI3                            : BOOL;
+    bDI4                            : BOOL;
+    bDI5                            : BOOL;
+    bDI6                            : BOOL;
+    bDI7                            : BOOL;
+    bDI8                            : BOOL;
+    bDI9                            : BOOL;
+    bDI10                           : BOOL;
+    bDI11                           : BOOL;
+    bDI12                           : BOOL;
+    bDI13                           : BOOL;
+    bDI14                           : BOOL;
+    bDI15                           : BOOL;
+    bDI16                           : BOOL;
+    bDI17                           : BOOL;
+    bDI18                           : BOOL;
+    bDI19                           : BOOL;
+    bDI20                           : BOOL;
+    bDI21                           : BOOL;
+    bDI22                           : BOOL;
+    bDI23                           : BOOL;
+    bDI24                           : BOOL;
+    bDI25                           : BOOL;
+    bDI26                           : BOOL;
+    bDI27                           : BOOL;
+    bDI28                           : BOOL;
+    bDI29                           : BOOL;
+    bDI30                           : BOOL;
+    bDI31                           : BOOL;
+    bDI32                           : BOOL;
+
+    // Debounced / rising-edge versions (set by POU_SENSOR)
+    bDI1_Rising                     : BOOL;
+    bDI2_Rising                     : BOOL;
+    bDI3_Rising                     : BOOL;
+    bDI4_Rising                     : BOOL;
+    bDI5_Rising                     : BOOL;
+    bDI6_Rising                     : BOOL;
+    bDI7_Rising                     : BOOL;
+    bDI8_Rising                     : BOOL;
+
+    // Falling-edge versions
+    bDI1_Falling                    : BOOL;
+    bDI2_Falling                    : BOOL;
+    bDI3_Falling                    : BOOL;
+    bDI4_Falling                    : BOOL;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  19.  DIGITAL OUTPUTS  —  DO1-DO32
+// ───────────────────────────────────────────────────────────────────────────────
+
+    bDO1                            : BOOL;    // Heating pump
+    bDO2                            : BOOL;    // Cooling pump
+    bDO3                            : BOOL;    // Boiler enable
+    bDO4                            : BOOL;    // AHU run
+    bDO5                            : BOOL;    // Chiller enable
+    bDO6                            : BOOL;    // Emergency lighting relay
+    bDO7                            : BOOL;    // DHW pump
+    bDO8                            : BOOL;    // Floor heating pump
+    bDO9                            : BOOL;    // Humidifier
+    bDO10                           : BOOL;    // Dehumidifier
+    bDO11                           : BOOL;    // spare
+    bDO12                           : BOOL;    // spare
+    bDO13                           : BOOL;
+    bDO14                           : BOOL;
+    bDO15                           : BOOL;
+    bDO16                           : BOOL;
+    bDO17                           : BOOL;
+    bDO18                           : BOOL;
+    bDO19                           : BOOL;
+    bDO20                           : BOOL;
+    bDO21                           : BOOL;
+    bDO22                           : BOOL;
+    bDO23                           : BOOL;
+    bDO24                           : BOOL;
+    bDO25                           : BOOL;
+    bDO26                           : BOOL;
+    bDO27                           : BOOL;
+    bDO28                           : BOOL;
+    bDO29                           : BOOL;
+    bDO30                           : BOOL;
+    bDO31                           : BOOL;
+    bDO32                           : BOOL;
+
+    // Named alarm / safety outputs
+    bDO_AlarmSiren                  : BOOL;
+    bDO_AlarmBeacon                 : BOOL;
+    bDO_FireDamper_Open             : BOOL;
+    bDO_EmergencyLighting           : BOOL;
+    bDO_DoorRelease_Main            : BOOL;
+    bDO_DoorRelease_Side            : BOOL;
+    bDO_UPS_Bypass                  : BOOL;
+    bDO_Generator_Start             : BOOL;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  20.  BUTTONS / SWITCHES  —  Wall panel inputs (POU_SENSOR)
+// ───────────────────────────────────────────────────────────────────────────────
+
+    // Raw physical inputs
+    bSwitch_Channel1                : BOOL;    // main light toggle
+    bSwitch_Channel2                : BOOL;
+    bSwitch_Channel3                : BOOL;
+    bSwitch_Channel4                : BOOL;
+
+    // Scene buttons
+    bButton_Scene_Full              : BOOL;
+    bButton_Scene_Work              : BOOL;
+    bButton_Scene_Relax             : BOOL;
+    bButton_Scene_Off               : BOOL;
+    bButton_Scene_Night             : BOOL;
+    bButton_Scene_Presentation      : BOOL;
+
+    // Curtain buttons
+    bButton_Curtain_Up              : BOOL;
+    bButton_Curtain_Down            : BOOL;
+    bButton_Curtain_Stop            : BOOL;
+    bButton_Curtain_Open            : BOOL;
+    bButton_Curtain_Close           : BOOL;
+
+    // Fan buttons
+    bButton_Fan_Boost               : BOOL;
+    bButton_Fan_Off                 : BOOL;
+    bButton_Fan_Auto                : BOOL;
+
+    // HVAC buttons
+    bButton_HVAC_Up                 : BOOL;
+    bButton_HVAC_Down               : BOOL;
+    bButton_HVAC_Auto               : BOOL;
+
+    // Debounced rising-edge outputs (set by POU_SENSOR)
+    bButton_Scene_Full_Rising       : BOOL;
+    bButton_Scene_Work_Rising       : BOOL;
+    bButton_Scene_Relax_Rising      : BOOL;
+    bButton_Scene_Off_Rising        : BOOL;
+    bButton_Scene_Night_Rising      : BOOL;
+    bButton_Fan_Boost_Rising        : BOOL;
+    bButton_Curtain_Up_Rising       : BOOL;
+    bButton_Curtain_Down_Rising     : BOOL;
+    bButton_Curtain_Stop_Rising     : BOOL;
+    bSwitch_Ch1_Rising              : BOOL;
+    bSwitch_Ch2_Rising              : BOOL;
+
+    // Key switches
+    bKeySwitch_Present              : BOOL;    // security key inserted
+    bKeySwitch_Cleaning             : BOOL;    // cleaning mode
+    bKeySwitch_Night                : BOOL;    // night standby
+    bKeySwitch_Secure               : BOOL;    // alarm arm/disarm
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  21.  PHONE / INTERCOM  (POU_PHONE)
+// ───────────────────────────────────────────────────────────────────────────────
+
+    bPhone_RingDetected             : BOOL;
+    bPhone_CallActive               : BOOL;
+    bPhone_LineConnected            : BOOL;
+    bPhone_OnHook                   : BOOL;
+
+    bPhone_LightsOnOnCall           : BOOL := TRUE;
+    bPhone_PauseAVOnCall            : BOOL := TRUE;
+    nPhone_LightSceneOnCall         : USINT := 1;
+
+    bPhone_DI_Ring                  : BOOL;
+    bPhone_DI_OffHook               : BOOL;
+    bPhone_DO_Ringer_Mute           : BOOL;
+
+    nPhone_LastCallTime             : UDINT;
+    nPhone_CallCount_Today          : UINT;
+    nPhone_CallDuration_Last        : UINT;                     // seconds
+
+    // Intercom / doorbell
+    bIntercom_Ring                  : BOOL;
+    bIntercom_DoorRelease           : BOOL;
+    bIntercom_LightsOnAtDoor        : BOOL := TRUE;
+    nIntercom_LightZone             : USINT := 0;
+    bIntercom_VideoActive           : BOOL;
+    bIntercom_Unlocked              : BOOL;
+    nIntercom_UnlockDuration        : UINT := 5;                // seconds pulse
+
+    nIntercom_RingCount_Today       : UINT;
+    nIntercom_LastRingTime          : UDINT;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  22.  ACCESS CONTROL  —  RFID / keycard
+// ───────────────────────────────────────────────────────────────────────────────
+
+    bRFID_CardPresented             : BOOL;
+    sRFID_LastCardID                : STRING(20);               // hex UID
+    bRFID_AccessGranted             : BOOL;
+    bRFID_AccessDenied              : BOOL;
+    nRFID_LastAccessTime            : UDINT;
+
+    bRFID_Door1_Granted             : BOOL;                     // per-door grant pulse
+    bRFID_Door2_Granted             : BOOL;
+    bRFID_Door7_Granted             : BOOL;                     // server room
+
+    nAccess_Level                   : USINT;                    // 0=none 1=staff 2=admin 3=super
+    bAccess_AntiPassback            : BOOL := TRUE;
+    nAccess_FailCount               : UINT;
+    bAccess_Lockout                 : BOOL;                     // too many fails
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  23.  PYADS CONTROL  —  Django ↔ PLC  (POU_PYADS_CTNRL)
+// ───────────────────────────────────────────────────────────────────────────────
+
+    // ── Watchdog ──
+    nPyADS_Watchdog_In              : UDINT;                    // Django writes every ≤5 s
+    nPyADS_Watchdog_Out             : UDINT;                    // PLC mirrors back
+    bPyADS_Connected                : BOOL;
+    nPyADS_LastHeartbeat            : UDINT;
+    nPyADS_DisconnectCount          : UINT;
+
+    // ── Command channel: Django → PLC ──
+    //   0=idle  1=set_brightness  2=set_fade  3=scene_recall
+    //   4=init  5=group_cmd  6=curtain_cmd  7=fan_cmd  8=all_off
+    //   9=hvac_setpoint  10=mode_change  11=reset_alarm  12=schedule_update
+    nPyADS_Command                  : USINT;
+    nPyADS_CommandArg1              : INT;
+    nPyADS_CommandArg2              : INT;
+    nPyADS_CommandArg3              : INT;
+    nPyADS_CommandArg4              : INT;                      // extended arg
+    sPyADS_CommandStr               : STRING(80);               // string arg (e.g. schedule JSON)
+    bPyADS_CommandAck               : BOOL;
+    bPyADS_CommandError             : BOOL;
+    nPyADS_CommandErrorCode         : USINT;
+
+    // ── Status channel: PLC → Django ──
+    nPyADS_Status_LightPercent      : USINT;
+    nPyADS_Status_ActualLevel       : BYTE;
+    bPyADS_Status_Ready             : BOOL;
+    bPyADS_Status_Error             : BOOL;
+    nPyADS_Status_ActiveScene       : USINT;
+    bPyADS_Status_Occupied          : BOOL;
+    nPyADS_Status_CO2               : INT;
+    rPyADS_Status_Temp              : REAL;
+    nPyADS_Status_FanSpeed          : USINT;
+    rPyADS_Status_Power             : REAL;
+    nPyADS_Status_AlarmCount        : UINT;
+    bPyADS_Status_FireAlarm         : BOOL;
+    nPyADS_Status_Mode              : USINT;
+
+    // ── Group arrays ──
+    nPyADS_Group_Levels             : ARRAY[0..15] OF BYTE;
+    nPyADS_Group_Actuals            : ARRAY[0..15] OF BYTE;
+    bPyADS_Group_Errors             : ARRAY[0..15] OF BOOL;
+    nPyADS_Group_Percents           : ARRAY[0..15] OF USINT;
+
+    // ── HVAC status arrays ──
+    rPyADS_HVAC_Setpoints           : ARRAY[1..8] OF REAL;
+    rPyADS_HVAC_Actuals             : ARRAY[1..8] OF REAL;
+
+    // ── Event flags: PLC → Django (set by PLC, cleared by Django) ──
+    bPyADS_Event_Button1            : BOOL;
+    bPyADS_Event_Button2            : BOOL;
+    bPyADS_Event_Motion             : BOOL;
+    bPyADS_Event_DoorOpened         : BOOL;
+    bPyADS_Event_AlarmTripped       : BOOL;
+    bPyADS_Event_ErrorNew           : BOOL;
+    bPyADS_Event_SceneChanged       : BOOL;
+    bPyADS_Event_OccupancyChanged   : BOOL;
+    bPyADS_Event_ModeChanged        : BOOL;
+    bPyADS_Event_IntercomRing       : BOOL;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  24.  COMMUNICATION  —  ADS / Modbus / BACnet / KNX
+// ───────────────────────────────────────────────────────────────────────────────
+
+    // ADS / Ethernet
+    bADS_Link_OK                    : BOOL;
+    nADS_ErrorCode                  : UDINT;
+    nADS_RxCount                    : UDINT;
+    nADS_TxCount                    : UDINT;
+
+    // Modbus TCP/RTU
+    bModbus_Comm_OK                 : BOOL;
+    nModbus_ErrorCount              : UINT;
+    nModbus_LastError               : UINT;
+    bModbus_Slave1_OK               : BOOL;
+    bModbus_Slave2_OK               : BOOL;
+    bModbus_Slave3_OK               : BOOL;
+    bModbus_Slave4_OK               : BOOL;
+
+    // BACnet / IP
+    bBACnet_Comm_OK                 : BOOL;
+    nBACnet_ErrorCode               : UINT;
+
+    // KNX / TP (if integration present)
+    bKNX_Comm_OK                    : BOOL;
+    nKNX_TxCount                    : UDINT;
+    nKNX_ErrorCount                 : UINT;
+
+    // MQTT (via TF6701 or external gateway)
+    bMQTT_Connected                 : BOOL;
+    nMQTT_PublishCount              : UDINT;
+    nMQTT_SubscribeCount            : UDINT;
+
+    // Heartbeat
+    bHeartbeat_1Hz                  : BOOL;
+    bHeartbeat_500ms                : BOOL;
+    nHeartbeat_Counter              : UDINT;
+
+    // Network time sync
+    bNTP_Synced                     : BOOL;
+    nNTP_LastSync                   : UDINT;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  25.  ALARMS & ERRORS
+// ───────────────────────────────────────────────────────────────────────────────
+
+    nAlarm_ActiveCount              : UINT;
+    nAlarm_TotalToday               : UINT;
+
+    // Process alarms
+    bAlarm_FireDetected             : BOOL;
+    bAlarm_SmokeDetected            : BOOL;
+    bAlarm_IntruderDetected         : BOOL;
+    bAlarm_FloodDetected            : BOOL;
+    bAlarm_GasLeak                  : BOOL;
+    bAlarm_PowerFail                : BOOL;
+    bAlarm_UPS_OnBattery            : BOOL;
+    bAlarm_UPS_LowBattery           : BOOL;
+    bAlarm_ServerRoom_Overheat      : BOOL;
+    bAlarm_CO2_High                 : BOOL;
+    bAlarm_CO2_Critical             : BOOL;
+    bAlarm_DALI_BusFault            : BOOL;
+    bAlarm_PLC_CommLost             : BOOL;
+    bAlarm_HumidityHigh             : BOOL;
+    bAlarm_HumidityLow              : BOOL;
+    bAlarm_FanFault                 : BOOL;
+    bAlarm_ValveFault               : BOOL;
+    bAlarm_BoilerFault              : BOOL;
+    bAlarm_ChillerFault             : BOOL;
+    bAlarm_TempSensorFault          : BOOL;
+    bAlarm_AnalogFault              : BOOL;
+    bAlarm_DoorForced               : BOOL;                     // door open without access grant
+    bAlarm_WindowRain               : BOOL;                     // window open + rain
+    bAlarm_FilterDirty              : BOOL;
+    bAlarm_LampReplace              : BOOL;
+
+    // Priorities  (1=critical  2=high  3=medium  4=low)
+    nAlarm_Priority_Fire            : USINT := 1;
+    nAlarm_Priority_Intruder        : USINT := 1;
+    nAlarm_Priority_CO2             : USINT := 2;
+    nAlarm_Priority_HVAC            : USINT := 3;
+
+    // Acknowledgement
+    bAlarm_AckAll                   : BOOL;
+    bAlarm_ResetAll                 : BOOL;
+    nAlarm_LastTimestamp            : UDINT;
+
+    // Ring buffer — last 20 error codes
+    nErrorLog                       : ARRAY[0..19] OF UDINT;
+    sErrorLog                       : ARRAY[0..19] OF STRING(60);
+    nErrorLog_Index                 : USINT;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  26.  SCHEDULES & TIMERS
+// ───────────────────────────────────────────────────────────────────────────────
+
+    bSchedule_Occupied              : BOOL;
+
+    nSchedule_StartHour             : USINT := 7;
+    nSchedule_StartMinute           : USINT := 30;
+    nSchedule_EndHour               : USINT := 19;
+    nSchedule_EndMinute             : USINT := 0;
+    bSchedule_WeekendEnabled        : BOOL := FALSE;
+    bSchedule_HolidayMode           : BOOL;
+
+    // Countdown timers (seconds remaining, 0 = expired)
+    nTimer_LightOff_Zone1           : UINT;
+    nTimer_LightOff_Zone2           : UINT;
+    nTimer_LightOff_Zone3           : UINT;
+    nTimer_LightOff_Zone4           : UINT;
+    nTimer_LightOff_Zone5           : UINT;
+    nTimer_LightOff_Zone6           : UINT;
+    nTimer_LightOff_Zone7           : UINT;
+    nTimer_LightOff_Zone8           : UINT;
+
+    // HVAC setback timer
+    nTimer_HVAC_Setback             : UINT;
+    nTimer_HVAC_Override            : UINT;
+
+    // Boost timers (fans, lights)
+    nTimer_Fan_Boost                : UINT;
+    nTimer_Light_Boost              : UINT;
+
+    // Door unlock pulse timer
+    nTimer_DoorUnlock               : UINT;
+
+    // Scheduled override expiry
+    nTimer_ModeOverride             : UINT;                     // seconds until auto-return
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  27.  BUILDING MODES / SCENES
+// ───────────────────────────────────────────────────────────────────────────────
+
+    // Active mode flags (only one TRUE at a time, enforced in POU_CONTROL)
+    bMode_Occupied                  : BOOL;
+    bMode_Unoccupied                : BOOL;
+    bMode_Cleaning                  : BOOL;
+    bMode_Night                     : BOOL;
+    bMode_Emergency                 : BOOL;
+    bMode_Presentation              : BOOL;
+    bMode_EcoSaving                 : BOOL;
+    bMode_Away                      : BOOL;
+    bMode_Holiday                   : BOOL;
+    bMode_TestFire                  : BOOL;                     // fire drill — suppress real outputs
+
+    nMode_Active                    : USINT;                    // 0=occupied 1=unoccupied 2=clean 3=night etc.
+    nMode_Request                   : USINT;
+    bMode_RequestAck                : BOOL;
+    nMode_Previous                  : USINT;                    // for return-after-override
+
+    // All-off / all-on
+    bAllLights_Off                  : BOOL;
+    bAllLights_On                   : BOOL;
+    bAllCurtains_AutoSun            : BOOL;
+    bAllSystems_Off                 : BOOL;
+    bAllSystems_Standby             : BOOL;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  28.  ENERGY METERING
+// ───────────────────────────────────────────────────────────────────────────────
+
+    // Active power (W)
+    rPower_Lighting                 : REAL;
+    rPower_HVAC                     : REAL;
+    rPower_Sockets                  : REAL;
+    rPower_Ventilation              : REAL;
+    rPower_Total                    : REAL;
+    rPower_Solar                    : REAL;                     // PV generation (W)
+    rPower_Net                      : REAL;                     // grid import/export
+
+    // Cumulative energy (kWh)
+    rEnergy_Lighting_kWh            : REAL;
+    rEnergy_HVAC_kWh                : REAL;
+    rEnergy_Sockets_kWh             : REAL;
+    rEnergy_Total_kWh               : REAL;
+    rEnergy_Solar_kWh               : REAL;
+    rEnergy_Today_kWh               : REAL;
+    rEnergy_Month_kWh               : REAL;
+
+    // Daily / monthly resets
+    bEnergy_ResetDaily              : BOOL;
+    bEnergy_ResetMonthly            : BOOL;
+
+    // Demand / peak
+    rPower_PeakToday                : REAL;
+    nPower_PeakHour                 : USINT;
+    rPower_DemandLimit              : REAL := 50000.0;          // W — load-shed threshold
+
+    // Grid
+    rGrid_Voltage_L1                : REAL;
+    rGrid_Voltage_L2                : REAL;
+    rGrid_Voltage_L3                : REAL;
+    rGrid_Current_L1                : REAL;
+    rGrid_Current_L2                : REAL;
+    rGrid_Current_L3               : REAL;
+    rGrid_Frequency                 : REAL;
+    rGrid_PowerFactor               : REAL;
+    bGrid_Fault                     : BOOL;
+    bGrid_Undervoltage              : BOOL;
+    bGrid_Overvoltage               : BOOL;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  29.  SOLAR / WEATHER STATION
+// ───────────────────────────────────────────────────────────────────────────────
+
+    rWeather_OutdoorTemp            : REAL;                     // °C
+    rWeather_Humidity               : REAL;                     // %RH
+    rWeather_WindSpeed              : REAL;                     // m/s
+    rWeather_WindDirection          : REAL;                     // degrees 0-360
+    rWeather_Rainfall               : REAL;                     // mm/h
+    rWeather_GHI                    : REAL;                     // W/m² global horizontal irradiance
+    rWeather_Illuminance            : REAL;                     // klux exterior
+    bWeather_Raining                : BOOL;
+    bWeather_Station_OK             : BOOL;
+
+    rSolar_PV_Power                 : REAL;                     // W
+    rSolar_PV_Energy                : REAL;                     // kWh today
+    rSolar_Battery_SOC              : REAL;                     // % state of charge
+    rSolar_Battery_Power            : REAL;                     // W  (+ charge / - discharge)
+    bSolar_Inverter_OK              : BOOL;
+    bSolar_Export_Active            : BOOL;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  30.  AUDIO / AV CONTROL
+// ───────────────────────────────────────────────────────────────────────────────
+
+    bAV_Power                       : BOOL;
+    bAV_Mute                        : BOOL;
+    nAV_Volume                      : USINT;                    // 0-100%
+    nAV_Input                       : USINT;                    // source select 0-8
+    bAV_ProjectorOn                 : BOOL;
+    bAV_ScreenDown                  : BOOL;
+    bAV_ScreenUp                    : BOOL;
+    bAV_PauseOnCall                 : BOOL := TRUE;
+    bAV_DarkenOnPresentation        : BOOL := TRUE;
+
+    // Zone audio
+    bAudio_Zone1_On                 : BOOL;
+    bAudio_Zone2_On                 : BOOL;
+    nAudio_Zone1_Volume             : USINT;
+    nAudio_Zone2_Volume             : USINT;
+    nAudio_Source                   : USINT;                    // 0=off 1=stream 2=local 3=announcement
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  31.  SECURITY
+// ───────────────────────────────────────────────────────────────────────────────
+
+    bSecurity_Armed                 : BOOL;
+    bSecurity_Armed_Away            : BOOL;
+    bSecurity_Armed_Night           : BOOL;
+    bSecurity_Disarmed              : BOOL;
+    bSecurity_AlarmActive           : BOOL;
+    bSecurity_Tamper                : BOOL;
+
+    nSecurity_ArmCode               : UINT;                     // PIN — compared in POU_SECURITY
+    bSecurity_ArmRequest            : BOOL;
+    bSecurity_DisarmRequest         : BOOL;
+    bSecurity_ArmAck                : BOOL;
+
+    bSecurity_PIR_Zone1             : BOOL;                     // security PIR (may differ from HVAC PIR)
+    bSecurity_PIR_Zone2             : BOOL;
+    bSecurity_PIR_Zone3             : BOOL;
+    bSecurity_PIR_Zone4             : BOOL;
+
+    bSecurity_GlassBreak_1          : BOOL;
+    bSecurity_GlassBreak_2          : BOOL;
+
+    nSecurity_Trigger_Zone          : USINT;                    // which zone triggered
+    nSecurity_LastAlarmTime         : UDINT;
+    nSecurity_AlarmCount_Today      : UINT;
+
+    bSecurity_CCTV_Recording        : BOOL;
+    nSecurity_CCTV_Channels         : USINT;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  32.  FIRE & SAFETY
+// ───────────────────────────────────────────────────────────────────────────────
+
+    bFire_AlarmActive               : BOOL;
+    bFire_AlarmAck                  : BOOL;
+    bFire_AlarmReset                : BOOL;
+    bFire_DrillMode                 : BOOL;                     // suppresses physical outputs
+
+    bSmoke_Detector_Z1              : BOOL;                     // zone 1
+    bSmoke_Detector_Z2              : BOOL;
+    bSmoke_Detector_Z3              : BOOL;
+    bSmoke_Detector_Z4              : BOOL;
+    bSmoke_Detector_Z5              : BOOL;
+    bSmoke_Detector_Z6              : BOOL;
+    bSmoke_Detector_Z7              : BOOL;
+    bSmoke_Detector_Z8              : BOOL;
+
+    bHeat_Detector_Z1               : BOOL;
+    bHeat_Detector_Z2               : BOOL;
+    bHeat_Detector_Z3               : BOOL;
+    bHeat_Detector_Z4               : BOOL;
+
+    bCO_Detector_Z1                 : BOOL;                     // carbon monoxide
+    bCO_Detector_Z2                 : BOOL;
+
+    bFire_Sprinkler_Flow            : BOOL;                     // flow switch — sprinkler activated
+    bFire_Suppression_Active        : BOOL;                     // gas suppression (server room)
+
+    bFire_Damper_Zone1              : BOOL;                     // fire damper open status
+    bFire_Damper_Zone2              : BOOL;
+    bFire_Damper_Zone3              : BOOL;
+    bFire_Damper_Zone4              : BOOL;
+
+    bEvacuation_Active              : BOOL;
+    bEmergencyLighting_Active       : BOOL;
+    nFire_Zone_Triggered            : USINT;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  33.  MAINTENANCE & DIAGNOSTICS
+// ───────────────────────────────────────────────────────────────────────────────
+
+    // DALI lamp burn hours per group
+    nLamp_Hours_Group0              : UDINT;
+    nLamp_Hours_Group1              : UDINT;
+    nLamp_Hours_Group2              : UDINT;
+    nLamp_Hours_Group3              : UDINT;
+    nLamp_Hours_Group4              : UDINT;
+    nLamp_Hours_Group5              : UDINT;
+    nLamp_Hours_Group6              : UDINT;
+    nLamp_Hours_Group7              : UDINT;
+    nLamp_Hours_Group8              : UDINT;
+    nLamp_Hours_Group9              : UDINT;
+    nLamp_Hours_Group10             : UDINT;
+    nLamp_Hours_Group11             : UDINT;
+    nLamp_Hours_Group12             : UDINT;
+    nLamp_Hours_Group13             : UDINT;
+    nLamp_Hours_Group14             : UDINT;
+    nLamp_Hours_Group15             : UDINT;
+    nLamp_Hours                     : ARRAY[0..15] OF UDINT;    // mirrored array
+
+    nLamp_Hours_Threshold           : UDINT := 50000;
+    bLamp_ReplaceAlarm              : ARRAY[0..15] OF BOOL;
+
+    // Fan service
+    nFan_Service_Threshold          : UDINT := 8760;            // 1 year hours
+    bFan1_ServiceDue                : BOOL;
+    bFan2_ServiceDue                : BOOL;
+    bFan3_ServiceDue                : BOOL;
+    bFan4_ServiceDue                : BOOL;
+
+    // Valve cycle counts (full 0→100→0 counted)
+    nHVAC_ValveCycles               : ARRAY[1..8] OF UDINT;
+    nValve_CycleThreshold           : UDINT := 100000;
+    bValve_ServiceDue               : ARRAY[1..8] OF BOOL;
+
+    // Maintenance mode
+    bMaintenance_Mode               : BOOL;
+    nMaintenance_Zone               : USINT;                    // which zone is under maintenance
+
+    // Remote reset / reboot
+    bRemote_ResetRequest            : BOOL;
+    bRemote_RebootConfirm           : BOOL;
+
+    // Self-test outputs
+    bSelfTest_Trigger               : BOOL;
+    bSelfTest_Running               : BOOL;
+    bSelfTest_Pass                  : BOOL;
+    nSelfTest_LastRun               : UDINT;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  34.  LOGGING & HISTORY
+// ───────────────────────────────────────────────────────────────────────────────
+
+    // Event ring buffer (last 50 events, index wraps)
+    sEventLog                       : ARRAY[0..49] OF STRING(100);
+    nEventLog_Index                 : USINT;
+    nEventLog_Count                 : UDINT;                    // total events since boot
+
+    // Daily energy snapshot (reset at midnight by Django)
+    rLog_Energy_Yesterday           : REAL;
+    rLog_PeakPower_Yesterday        : REAL;
+    nLog_AlarmCount_Yesterday       : UINT;
+
+    // Trend sample interval (seconds)
+    nTrend_SampleInterval           : UINT := 60;
+    bTrend_Enable                   : BOOL := TRUE;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  35.  PID CONTROLLERS  —  setpoints shared by POU_AI_CONTROL
+// ───────────────────────────────────────────────────────────────────────────────
+
+    // Zone temperature PID 1
+    rPID1_Setpoint                  : REAL := 21.0;
+    rPID1_Actual                    : REAL;
+    rPID1_Output                    : REAL;                     // 0.0-100.0%
+    rPID1_Kp                        : REAL := 2.0;
+    rPID1_Ki                        : REAL := 0.1;
+    rPID1_Kd                        : REAL := 0.05;
+    bPID1_Enable                    : BOOL := TRUE;
+    bPID1_ManualMode                : BOOL;
+    rPID1_ManualOutput              : REAL;
+
+    // Zone temperature PID 2
+    rPID2_Setpoint                  : REAL := 21.0;
+    rPID2_Actual                    : REAL;
+    rPID2_Output                    : REAL;
+    rPID2_Kp                        : REAL := 2.0;
+    rPID2_Ki                        : REAL := 0.1;
+    rPID2_Kd                        : REAL := 0.05;
+    bPID2_Enable                    : BOOL := TRUE;
+    bPID2_ManualMode                : BOOL;
+    rPID2_ManualOutput              : REAL;
+
+    // CO2 / ventilation PID
+    rPID_CO2_Setpoint               : REAL := 800.0;            // ppm
+    rPID_CO2_Actual                 : REAL;
+    rPID_CO2_Output                 : REAL;                     // fan speed %
+    rPID_CO2_Kp                     : REAL := 0.5;
+    rPID_CO2_Ki                     : REAL := 0.05;
+    rPID_CO2_Kd                     : REAL := 0.0;
+    bPID_CO2_Enable                 : BOOL := TRUE;
+
+    // Daylight / lux PID
+    rPID_Lux_Setpoint               : REAL := 500.0;            // target lux
+    rPID_Lux_Actual                 : REAL;
+    rPID_Lux_Output                 : REAL;                     // DALI trim %
+    rPID_Lux_Kp                     : REAL := 1.0;
+    rPID_Lux_Ki                     : REAL := 0.02;
+    rPID_Lux_Kd                     : REAL := 0.0;
+    bPID_Lux_Enable                 : BOOL := TRUE;
+
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  36.  SYSTEM CONSTANTS  (declared as VAR_GLOBAL CONSTANT in a separate GVL
+//       but mirrored here as modifiable parameters for runtime tuning)
+// ───────────────────────────────────────────────────────────────────────────────
+
+    // DALI
+    cDALI_MaxLevel                  : BYTE := 254;
+    cDALI_MinLevel                  : BYTE := 0;
+    cDALI_DefaultFade               : USINT := 4;
+    cDALI_EmergencyFade             : USINT := 0;
+
+    // Timing
+    cPyADS_WatchdogTimeout          : UDINT := 10000;           // ms — disconnect if exceeded
+    cScan_IntervalMs                : UDINT := 10;              // PLC task cycle ms
+
+    // Physical limits
+    cFan_MinRun                     : USINT := 10;              // % — below this, stop fan
+    cValve_MinPulse                 : UINT := 500;              // ms — minimum valve pulse
+    cCurtain_SafeWindSpeed          : REAL := 10.0;             // m/s — above this, retract
+
+    // Temperature limits
+    cTemp_AbsoluteMin               : REAL := -30.0;            // °C sensor plausibility
+    cTemp_AbsoluteMax               : REAL := 80.0;
+
+    // Energy
+    cPower_MaxLoad                  : REAL := 100000.0;         // W — building fuse rating
+
+
+	DALI: ST_KL6821InData;
+END_VAR]]></Declaration>
+  </GVL>
+</TcPlcObject>

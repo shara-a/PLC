@@ -1,0 +1,15 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Refactors>
+  <Renames>
+    <RenamedType>
+      <Type guid="5f984fb2-d1a7-4e11-b45b-34c28b972953">POU</Type>
+      <From>POU</From>
+      <To>POU_LIGHTS</To>
+    </RenamedType>
+    <RenamedType>
+      <Type guid="798a81ae-42f9-4dd4-95f1-068645761031">POU_SNSOR</Type>
+      <From>POU_snsor</From>
+      <To>POU_SENSOR</To>
+    </RenamedType>
+  </Renames>
+</Refactors>

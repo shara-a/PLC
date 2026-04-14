@@ -1,0 +1,15 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4024.16">
+  <POU Name="POU_PYADS_CTNRL" Id="{4d4c19e8-909d-4029-9b1f-2b37ed52eada}" SpecialFunc="None">
+    <Declaration><![CDATA[PROGRAM POU_PYADS_CTNRL
+VAR
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[]]></ST>
+    </Implementation>
+    <LineIds Name="POU_PYADS_CTNRL">
+      <LineId Id="5" Count="0" />
+    </LineIds>
+  </POU>
+</TcPlcObject>
